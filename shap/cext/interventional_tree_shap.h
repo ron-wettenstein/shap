@@ -62,11 +62,16 @@ private:
     std::vector<Share> shares_;
 };
 
+// Whether a value that is not missing goes left.
+inline bool GoesLeft(double threshold, int threshold_type, double value) {
+    if (threshold_type == 1) return category_in_threshold(threshold, value);
+    return value <= threshold;
+}
+
 inline bool GoesLeft(const TreeEnsemble &tree, unsigned node, const double *x, const bool *missing) {
     unsigned feature = tree.features[node];
     if (missing[feature]) return tree.children_default[node] == tree.children_left[node];
-    if (tree.threshold_types[node] == 1) return category_in_threshold(tree.thresholds[node], x[feature]);
-    return x[feature] <= tree.thresholds[node];
+    return GoesLeft(tree.thresholds[node], tree.threshold_types[node], x[feature]);
 }
 
 // One explained or background row, with its missing-value mask.
@@ -221,10 +226,7 @@ public:
         : coefficients_(coefficients), data_(data), outputs_(outputs), bit_of_feature_(data.M, -1),
           foreground_((depth + 1) * data.num_X), background_((depth + 1) * data.num_R),
           x_left_(depth * data.num_X), r_left_(depth * data.num_R), row_slot_(data.num_X),
-          slot_(std::size_t(1) << kMaxPatternBits, -1) {
-        for (std::size_t i = 0; i < data.num_X; ++i) x_.push_back(ForegroundRow(data, i));
-        for (std::size_t j = 0; j < data.num_R; ++j) r_.push_back(BackgroundRow(data, j));
-    }
+          slot_(std::size_t(1) << kMaxPatternBits, -1) {}
 
     // Add one tree's attributions, summed rather than averaged over references, into phi.
     void Run(const TreeEnsemble &tree, double *phi) {
@@ -241,6 +243,19 @@ private:
     Pattern *Foreground(std::size_t depth) { return foreground_.data() + depth * data_.num_X; }
     Pattern *Background(std::size_t depth) { return background_.data() + depth * data_.num_R; }
 
+    // Which rows go left at a node. Reads the node's split once rather than once per row.
+    void EvaluateSplit(unsigned node, const double *values, const bool *missing, std::size_t rows,
+                       std::uint8_t *left) const {
+        const std::size_t feature = tree_->features[node], columns = data_.M;
+        const double threshold = tree_->thresholds[node];
+        const int threshold_type = tree_->threshold_types[node];
+        const bool default_left = tree_->children_default[node] == tree_->children_left[node];
+        for (std::size_t i = 0; i < rows; ++i) {
+            std::size_t cell = i * columns + feature;
+            left[i] = missing[cell] ? default_left : GoesLeft(threshold, threshold_type, values[cell]);
+        }
+    }
+
     // Each row's child pattern: a new feature takes the condition as its bit, and a
     // repeated feature must also satisfy it.
     static void Descend(const Pattern *parent, const std::uint8_t *left, bool to_left, Pattern bit, bool repeated,
@@ -255,8 +270,8 @@ private:
         if (tree_->is_leaf(node)) return Leaf(node, depth, bits);
         unsigned feature = tree_->features[node];
         std::uint8_t *x_left = x_left_.data() + depth * data_.num_X, *r_left = r_left_.data() + depth * data_.num_R;
-        for (std::size_t i = 0; i < data_.num_X; ++i) x_left[i] = GoesLeft(*tree_, node, x_[i].values, x_[i].missing);
-        for (std::size_t j = 0; j < data_.num_R; ++j) r_left[j] = GoesLeft(*tree_, node, r_[j].values, r_[j].missing);
+        EvaluateSplit(node, data_.X, data_.X_missing, data_.num_X, x_left);
+        EvaluateSplit(node, data_.R, data_.R_missing, data_.num_R, r_left);
         int &bit_index = bit_of_feature_[feature];
         bool repeated = bit_index >= 0;
         if (!repeated) {
@@ -372,7 +387,6 @@ private:
     std::size_t outputs_;
     const TreeEnsemble *tree_ = nullptr;
     double *phi_ = nullptr;
-    std::vector<Row> x_, r_;
     std::vector<int> bit_of_feature_;
     std::vector<unsigned> feature_of_bit_;
     std::vector<Pattern> foreground_, background_;
